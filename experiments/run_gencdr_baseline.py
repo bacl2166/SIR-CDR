@@ -41,8 +41,19 @@ def eligible_cards(cards, reserved=()):
                   key=lambda c: (-c['memory_free_mib'], c['index']))
 
 
-def folder(root, batch):
-    return root/'artifacts/gencdr_baseline'/validate_batch_id(batch)
+def folder(root, batch, output_root=None):
+    if output_root is None:
+        return root/'artifacts/gencdr_baseline'/validate_batch_id(batch)
+    parent = Path(output_root).expanduser().resolve()
+    target = (parent/validate_batch_id(batch)).resolve()
+    protected = ('data', 'artifacts/embeddings', 'artifacts/tokenizer', 'artifacts/amazon_recommendation')
+    if any(target.is_relative_to((root/p).resolve()) for p in protected):
+        raise ValueError('Output root must not be inside frozen input/SIR asset directories')
+    return target
+
+
+def output_folder(args):
+    return folder(args.root, args.batch_id, getattr(args, 'output_root', None))
 
 
 def job_folder(out, job):
@@ -81,6 +92,7 @@ def local_model_seal(config):
 def request(args, config):
     return dict(schema='gencdr-existing-assets-v1', model_label=MODEL_LABEL, paper_reproduction=False,
         root=str(args.root), source_batch=args.source_batch, jobs=jobs(), config=config.payload(),
+        output_dir=str(output_folder(args)), disk_policy='actual-output-filesystem',
         source=source_identity(), maximum_workers=args.max_workers, minimum_disk_gib=MINIMUM_DISK_GIB,
         minimum_free_mib=MINIMUM_FREE_MIB, job_ram_gib=24, automatic_empty_gpu_only=True,
         model_specific_tokenizer_fitting=True, processed_asset_writes=False,
@@ -112,10 +124,10 @@ def trained(out, job, declaration):
     return True
 
 
-def host_admission(root, reserved=0):
+def host_admission(output_dir, reserved=0):
     from experiments.run_gencdr_six import check_host_pressure, admit_host_budget
-    if shutil.disk_usage(root).free < MINIMUM_DISK_GIB*2**30:
-        raise ResourceWait(f'disk free below {MINIMUM_DISK_GIB} GiB')
+    if shutil.disk_usage(output_dir).free < MINIMUM_DISK_GIB*2**30:
+        raise ResourceWait(f'output disk free below {MINIMUM_DISK_GIB} GiB: {output_dir}')
     try:
         check_host_pressure()
         admit_host_budget(available=host_resources()['memory'].get('MemAvailable', 0), reserved=reserved, required=24*2**30)
@@ -150,7 +162,7 @@ def queue(args, out, declaration, phase, complete):
             reason = 'no empty GPU with >=24 GiB free'
             while pending and len(active) < args.max_workers:
                 try:
-                    host_admission(args.root, len(active)*24*2**30)
+                    host_admission(out, len(active)*24*2**30)
                     cards = eligible_cards(query_gpu_inventory(), {c['uuid'] for _, c in active.values()})
                 except (ResourceWait, RuntimeError) as error:
                     reason = str(error)
@@ -187,6 +199,8 @@ def launch(args, out, job, card, phase):
     command = [sys.executable, '-u', str(Path(__file__).resolve()), '--root', str(args.root),
         '--batch-id', args.batch_id, '--source-batch', args.source_batch, '--worker', phase,
         '--pair', job['pair'], '--seed', str(job['seed'])]
+    if getattr(args, 'output_root', None) is not None:
+        command += ['--output-root', str(Path(args.output_root).expanduser().resolve())]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=card['uuid'], SIR_EXPECTED_GPU_UUID=card['uuid'])
     log = out/'logs'/f'{key(job)}_{phase}.log'
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -200,8 +214,10 @@ def launch(args, out, job, card, phase):
 
 def worker(args):
     import torch
-    out = folder(args.root, args.batch_id)
+    out = output_folder(args)
     declaration = read(out/'declaration.json')
+    if declaration['request'].get('output_dir') != str(out):
+        raise RuntimeError('Worker output directory differs from immutable request')
     if declaration['request']['source'] != source_identity():
         raise RuntimeError('Worker code identity changed')
     config = BaselineConfig(**declaration['request']['config'])
@@ -239,7 +255,7 @@ def worker(args):
 
 
 def run(args):
-    out = folder(args.root, args.batch_id)
+    out = output_folder(args)
     config = config_from(args.config)
     with operation_lock(out/'controller'):
         bind(out/'request.json', request(args, config))
@@ -284,6 +300,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path('/Data/lihb/SIR-CDR'))
+    parser.add_argument('--output-root', type=Path, help='Artifact parent directory; frozen inputs remain under --root')
     parser.add_argument('--batch-id', default=BASELINE_BATCH)
     parser.add_argument('--source-batch', default=SOURCE_BATCH)
     parser.add_argument('--max-workers', type=int, default=2)
@@ -301,9 +318,9 @@ def main():
         parser.error('max-workers 1..8 and poll-seconds >=5 required')
     os.environ.update(HF_HUB_OFFLINE='1', TOKENIZERS_PARALLELISM='false',
         OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', CUBLAS_WORKSPACE_CONFIG=':4096:8', NVIDIA_TF32_OVERRIDE='0')
-    out = folder(args.root, args.batch_id)
+    out = output_folder(args)
     if args.action == 'status':
-        print(json.dumps(dict(model_label=MODEL_LABEL,
+        print(json.dumps(dict(model_label=MODEL_LABEL, output_dir=str(out),
             request_exists=(out/'request.json').exists(), assets_bound=(out/'declaration.json').exists(),
             training_complete=sum((job_folder(out, j)/'manifest.json').is_file() and
                 read(job_folder(out, j)/'manifest.json').get('complete') is True for j in jobs()),

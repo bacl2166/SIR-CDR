@@ -362,3 +362,6 @@ See the [implementation boundaries and deployment guide](docs/gencdr_baseline_ex
 
 For automatic idle-card use across GPUs 0..7 while retaining active Amazon
 workers, see [eight-GPU live expansion](docs/amazon_eight_gpu_zh.md).
+
+When inputs and new baseline outputs use different disks, use
+[GenCDR output storage](docs/gencdr_output_storage_zh.md) to check the actual output filesystem.
