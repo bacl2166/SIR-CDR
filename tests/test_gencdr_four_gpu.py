@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -25,10 +26,12 @@ class FourGPUContinuationTests(unittest.TestCase):
         from experiments import resume_gencdr_four_gpu as four
         with tempfile.TemporaryDirectory() as tmp:
             tool = Path(tmp)/'original'
-            subprocess.run(['git', 'clone', '--shared', '--quiet', '--no-checkout',
-                            str(four.CODE), str(tool)], check=True, capture_output=True)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_CONFIG_')}
+            cloned = subprocess.run(['git', 'clone', '--shared', '--quiet', '--no-checkout',
+                                     str(four.CODE), str(tool)], capture_output=True, text=True, env=env)
+            self.assertEqual(cloned.returncode, 0, cloned.stderr)
             subprocess.run(['git', '-C', str(tool), 'checkout', '--quiet', four.ORIGINAL_COMMIT],
-                           check=True, capture_output=True)
+                           check=True, capture_output=True, env=env)
             program = '''
 import importlib.util
 from pathlib import Path
@@ -44,7 +47,7 @@ assert old.source_identity()['commit'] == module.ORIGINAL_COMMIT
 print('PINNED_SOURCE_LOADED')
 '''
             result = subprocess.run([sys.executable, '-c', program, str(Path(four.__file__)), str(tool)],
-                                    cwd=tmp, check=True, capture_output=True, text=True)
+                                    cwd=tmp, check=True, capture_output=True, text=True, env=env)
             self.assertIn('PINNED_SOURCE_LOADED', result.stdout)
 
     def test_fixed_pool_ignores_other_free_gpus_and_rejects_bad_indices(self):
