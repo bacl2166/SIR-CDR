@@ -101,7 +101,9 @@ def owned_processes():
             if (path/'stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z':
                 continue
             argv = (path/'cmdline').read_bytes().decode(errors='replace').strip('\0').split('\0')
-            result.append(dict(pid=int(path.name), argv=argv, cwd=str((path/'cwd').resolve(strict=True))))
+            # cmdline is sufficient for excluding unrelated processes. Defer cwd
+            # inspection: same-UID protected daemons can deny reading this link.
+            result.append(dict(pid=int(path.name), argv=argv, cwd_path=str(path/'cwd')))
         except (FileNotFoundError, ProcessLookupError):
             continue
     return result
@@ -116,17 +118,25 @@ def refuse_live_phones(root, batch, processes=None):
         return values[0] if values else None
     for p in owned_processes() if processes is None else processes:
         argv = p['argv']
+        script = next((Path(v).name for v in argv if v.endswith('.py')), '')
+        controller = script == 'run_gencdr_six.py' and option(argv, '--batch-id') == batch
+        phone_worker = (script in ('run_gencdr_shared.py', 'run_llm_cdr.py', 'recover_llm_evaluation.py')
+                        and any(PAIR in v for v in argv) and batch in ' '.join(argv))
+        if not controller and not phone_worker:
+            continue
         other_root = Path(option(argv, '--root') or str(root))
         if not other_root.is_absolute():
-            other_root = Path(p['cwd'])/other_root
+            try:
+                cwd = Path(p['cwd']) if 'cwd' in p else Path(p['cwd_path']).resolve(strict=True)
+            except (OSError, KeyError) as error:
+                raise RuntimeError(f'Cannot verify relative root of relevant process {p["pid"]}') from error
+            other_root = cwd/other_root
         if other_root.resolve() != root:
             continue
-        script = next((Path(v).name for v in argv if v.endswith('.py')), '')
-        if script == 'run_gencdr_six.py' and option(argv, '--batch-id') == batch:
+        if controller:
             raise RuntimeError('Original six-direction controller exists; refuse competing scheduler')
-        if script in ('run_gencdr_shared.py', 'run_llm_cdr.py', 'recover_llm_evaluation.py'):
-            if any(PAIR in v for v in argv) and (batch in ' '.join(argv)):
-                raise RuntimeError(f'An original Phones worker exists: {p["pid"]}')
+        if phone_worker:
+            raise RuntimeError(f'An original Phones worker exists: {p["pid"]}')
 
 
 def run(modules, args):

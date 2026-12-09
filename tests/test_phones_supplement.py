@@ -10,6 +10,46 @@ from unittest.mock import patch
 
 
 class PhonesSupplementTests(unittest.TestCase):
+    def test_inventory_never_resolves_protected_cwd(self):
+        from experiments import resume_phones_electronics as runner
+        with tempfile.TemporaryDirectory() as tmp:
+            process = Path(tmp)/'123'
+            process.mkdir()
+            (process/'stat').write_text('123 (python) S 0 0')
+            (process/'cmdline').write_bytes(b'python\0unrelated.py\0')
+            uid = process.stat().st_uid
+            with patch.object(sys, 'platform', 'linux'), \
+                 patch.object(os, 'getuid', return_value=uid, create=True), \
+                 patch.object(Path, 'iterdir', return_value=iter([process])), \
+                 patch.object(Path, 'resolve', side_effect=PermissionError('protected cwd')):
+                records = runner.owned_processes()
+            self.assertEqual(records[0]['pid'], 123)
+            self.assertEqual(records[0]['argv'], ['python', 'unrelated.py'])
+
+    def test_unrelated_protected_cwd_is_not_read(self):
+        from experiments.resume_phones_electronics import refuse_live_phones
+        root = Path('/data/project').resolve()
+        process = dict(pid=123, argv=['python', 'unrelated.py', '--root', '../private'])
+        # No cwd is present: unrelated processes must be rejected by script name first.
+        refuse_live_phones(root, 'paper-reference-v2', processes=[process])
+
+    def test_related_absolute_root_needs_no_cwd_but_still_blocks_duplicate(self):
+        from experiments.resume_phones_electronics import refuse_live_phones
+        root = Path('/data/project').resolve()
+        process = dict(pid=123, argv=['python', 'run_gencdr_shared.py', '--root', str(root),
+                                     '--pairs', 'phones_to_electronics', '--batch-id', 'paper-reference-v2'])
+        with self.assertRaisesRegex(RuntimeError, 'Phones worker exists'):
+            refuse_live_phones(root, 'paper-reference-v2', processes=[process])
+
+    def test_related_relative_root_with_unreadable_cwd_refuses_safely(self):
+        from experiments.resume_phones_electronics import refuse_live_phones
+        root = Path('/data/project').resolve()
+        process = dict(pid=123, cwd_path='/proc/123/cwd', argv=['python', 'run_gencdr_shared.py',
+            '--root', '../project', '--pairs', 'phones_to_electronics', '--batch-id', 'paper-reference-v2'])
+        with patch.object(Path, 'resolve', side_effect=PermissionError('protected cwd')):
+            with self.assertRaisesRegex(RuntimeError, 'relative root'):
+                refuse_live_phones(root, 'paper-reference-v2', processes=[process])
+
     def test_original_a887_import_and_model_configuration_in_fresh_process(self):
         from experiments import resume_phones_electronics as runner
         with tempfile.TemporaryDirectory() as tmp:
